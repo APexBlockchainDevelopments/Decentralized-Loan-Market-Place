@@ -2,14 +2,18 @@
 pragma solidity 0.8.23;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Library} from "./libraries/Library.sol";
 
-contract LoanMarketPlace is Ownable{
+contract LoanMarketPlace is Ownable, ReentrancyGuard {
+    using SafeERC20 for IERC20;
 
     uint256 private accountIds; //Used to keep track of Accounts
     uint256 private loanIds;  //Used to keep track of loans
     uint256 constant private platFormFee = 100;
+    uint256 constant private maxDuration = 3650 days; //Without a limit, startTime + duration can overflow and freeze the loan
 
     mapping(address => bool) private approvedCollateralTokens; //Used for tokens that are approved for collateral usage. 
 
@@ -21,12 +25,10 @@ contract LoanMarketPlace is Ownable{
     mapping(address => uint256[]) private borrowerToLoansTheyProposed;
     mapping(address => uint256[2][]) private lenderToAllLoansBidOn;
 
+    mapping(address => uint256) private lockedCollateral; // Per token: collateral that belongs to loans still in progress
+
 
     constructor() Ownable(msg.sender){}
-
-    receive() external payable {}
-
-    fallback() external payable {revert();}
 
     /**
      * @param _token This is the name of the token to be used for collateral
@@ -80,6 +82,7 @@ contract LoanMarketPlace is Ownable{
         require(accounts[msg.sender].wallet != address(0), "Account does not exist");
         require(approvedCollateralTokens[collateralToken], "Collateral Token Not Approved");
         require(duration > 3600, "Loan Duration too Short");
+        require(duration <= maxDuration, "Loan Duration too Long");
         require(amount != 0, "Loan Amount cannot be zero");
 
         loans[loanIds] = Library.Loan({
@@ -127,16 +130,29 @@ contract LoanMarketPlace is Ownable{
         loan.bids++;
     }
 
+    /**
+     * @param _loanId - this is the id of the loan the lender bid on
+     * @param _bidId - this is the id of the bid the lender wants to cancel
+     * @dev This function allows lenders to withdraw a bid that has not been selected yet.
+     * It stays in the list of bids as an empty entry, with address 0 as its lender and an APR of 0.
+     */
+    function cancelBid(uint256 _loanId, uint256 _bidId) external {
+        Library.Bid storage bid = loanOffers[_loanId][_bidId];
+        require(bid.lender == msg.sender, "You are not the lender of this bid");
+        require(!bid.accepted, "Bid has already been selected");
+        delete loanOffers[_loanId][_bidId];
+    }
 
     /**
      * @param _loanId - This is the id of the loan the borrower wishes to select as their lender
      * @param _selectedBid This is the particular bid the the borrower wants to select
      * @dev This function allows the borrower to select the bid they wish to use for the loan.
      */
-    function selectBid(uint256 _loanId, uint256 _selectedBid) external {
+    function selectBid(uint256 _loanId, uint256 _selectedBid) external nonReentrant {
         Library.Loan storage selectedLoan = loans[_loanId];
         require(selectedLoan.borrower == msg.sender, "You are not the borrower of this loan");
         require(selectedLoan.bid.lender == address(0), "Bid has already been selected");
+        require(approvedCollateralTokens[selectedLoan.collateralToken], "Collateral Token Not Approved");
         require(block.timestamp >= selectedLoan.creationTimeStamp + 7 days, "Cannot select bid until bidding process is over");
         require(block.timestamp <= selectedLoan.creationTimeStamp + 14 days, "Bidding period has ended, this loan is dead");
 
@@ -147,53 +163,65 @@ contract LoanMarketPlace is Ownable{
         selectedLoan.bid = selectedBid;
         selectedLoan.loanStatus = Library.LoanStatus.InProgress;
         selectedLoan.startTime = block.timestamp;
+        lockedCollateral[selectedLoan.collateralToken] += selectedLoan.collateralAmount;
 
-        IERC20(selectedLoan.loanToken).transferFrom(selectedLoan.bid.lender, selectedLoan.borrower, selectedLoan.amount);
-        IERC20(selectedLoan.collateralToken).transferFrom(selectedLoan.borrower, address(this), selectedLoan.collateralAmount);
+        IERC20(selectedLoan.loanToken).safeTransferFrom(selectedLoan.bid.lender, selectedLoan.borrower, selectedLoan.amount);
+
+        // Payouts are based on collateralAmount, so a token that delivers less (fee on transfer) must not get in
+        IERC20 collateralToken = IERC20(selectedLoan.collateralToken);
+        uint256 balanceBefore = collateralToken.balanceOf(address(this));
+        collateralToken.safeTransferFrom(selectedLoan.borrower, address(this), selectedLoan.collateralAmount);
+        require(collateralToken.balanceOf(address(this)) == balanceBefore + selectedLoan.collateralAmount, "Collateral not received in full");
     }
 
     /**
      * @param _loanId - This is the id of the loan the borrower wishes to repay
      * @dev This function allows borrower to repay the loan and claim the collateral back
      */
-    function repayLoan(uint256 _loanId) external {
+    function repayLoan(uint256 _loanId) external nonReentrant {
         Library.Loan storage selectedLoan = loans[_loanId];
         require(selectedLoan.borrower == msg.sender, "You are not the borrower of this loan");
         require(block.timestamp <= selectedLoan.startTime + selectedLoan.duration, "Loan repayment period has ended");
         require(selectedLoan.loanStatus == Library.LoanStatus.InProgress, "Loan is not in Progress");
 
+        // Close the loan before any token moves, so a token that calls back in finds nothing left to take
+        selectedLoan.loanStatus = Library.LoanStatus.Repaid;
+        lockedCollateral[selectedLoan.collateralToken] -= selectedLoan.collateralAmount;
+
         uint256 totalAmountToBeRepaid = selectedLoan.amount + calculateInterest(selectedLoan.amount, selectedLoan.bid.APRoffer, selectedLoan.duration);
-        IERC20(selectedLoan.loanToken).transferFrom(selectedLoan.borrower, selectedLoan.bid.lender, totalAmountToBeRepaid);
+        IERC20(selectedLoan.loanToken).safeTransferFrom(selectedLoan.borrower, selectedLoan.bid.lender, totalAmountToBeRepaid);
 
         uint256 totalCollateralToBeRepaid = selectedLoan.collateralAmount - calculatePlatformFees(selectedLoan.collateralAmount);
-        IERC20(selectedLoan.collateralToken).transfer(selectedLoan.borrower, totalCollateralToBeRepaid);
-
-        selectedLoan.loanStatus = Library.LoanStatus.Repaid;
+        IERC20(selectedLoan.collateralToken).safeTransfer(selectedLoan.borrower, totalCollateralToBeRepaid);
     }
 
     /**
      * @param _loanId - This is the id of the loan the lender wants to claim the collateral
      * @dev This allowd the lender to claim collateral on a loan that has not be repaid
      */
-    function claimCollateral(uint256 _loanId) external {
+    function claimCollateral(uint256 _loanId) external nonReentrant {
         Library.Loan storage selectedLoan = loans[_loanId];
         require(selectedLoan.bid.lender == msg.sender, "You are not the lender of this loan");
-        require(block.timestamp >= selectedLoan.startTime + selectedLoan.duration, "Cannot claim collateral until loan duration is over");
+        require(selectedLoan.loanStatus == Library.LoanStatus.InProgress, "Loan is not in Progress");
+        require(block.timestamp > selectedLoan.startTime + selectedLoan.duration, "Cannot claim collateral until loan duration is over");
     
         selectedLoan.loanStatus = Library.LoanStatus.Defaulted;
+        lockedCollateral[selectedLoan.collateralToken] -= selectedLoan.collateralAmount;
     
         uint256 totalCollateralToBeRepaid = selectedLoan.collateralAmount - calculatePlatformFees(selectedLoan.collateralAmount);
-        IERC20(selectedLoan.collateralToken).transfer(msg.sender, totalCollateralToBeRepaid);
+        IERC20(selectedLoan.collateralToken).safeTransfer(msg.sender, totalCollateralToBeRepaid);
     }
 
 
     /**
      * @param _token - The Address of the ERC20 to be claimed - this would be a collateral token
      * @param _amount -  The amount the owner wishes to send
-     * @dev This function allows for the owner to claim any sort of platfees that may occur.
+     * @dev This function allows for the owner to claim platform fees. Collateral that belongs to a loan in progress is off limits.
      */
-    function claimERC20(address _token, uint256 _amount) external onlyOwner {
-        IERC20(_token).transfer(owner(), _amount);
+    function claimERC20(address _token, uint256 _amount) external onlyOwner nonReentrant {
+        uint256 available = IERC20(_token).balanceOf(address(this)) - lockedCollateral[_token];
+        require(_amount <= available, "Amount includes locked collateral");
+        IERC20(_token).safeTransfer(owner(), _amount);
     }
 
 
@@ -232,7 +260,10 @@ contract LoanMarketPlace is Ownable{
         return approvedCollateralTokens[_token];
     }
 
-    
+    function getLockedCollateral(address _token) public view returns(uint256) {
+        return lockedCollateral[_token];
+    }
+
     function getLoan(uint256 loanId) public view returns(Library.Loan memory){
         return loans[loanId];
     }
