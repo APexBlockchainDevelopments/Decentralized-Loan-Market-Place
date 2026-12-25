@@ -13,3 +13,6 @@ docs/
 # Dotenv file
 .env
 .notes.md
+# Build output of the audit tests against the original contract
+out-original/
+cache-original/

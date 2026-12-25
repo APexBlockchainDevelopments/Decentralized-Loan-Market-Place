@@ -1,16 +1,42 @@
-## Decentralized Fixed Rate Lending Marketplace
+# Decentralized Loan Marketplace
 
-The concept is to create a marketplace that connects borrowers with lenders. Borrowers create a proposed loan with the amount requested to borrow and the lenders can bid on the loan giving the borrower the lowest possible APR. Lenders are able to make yield on their assets. This provides a mutual beneficial marketplace for both lenders and borrowers.  To ensure the loan is repaid a borrower is also capable of attaching collateral amount before submitting their proposed loan. If the loan is not repaid in the duration of the proposed loan the lender and claim the collateral for themselves. A small platfrom fee is taken from the collateral as to provide support for the platform. 
+A lending contract in Solidity without a bank or a price feed. Borrowers put up collateral and ask for a loan with a fixed term, and lenders compete on the interest rate.
 
+**All 29 of its original tests passed while anyone could drain it.** The [security review](audit/REPORT.md) finds 11 problems, two of them critical, fixes 10 of them, and proves that the fixed contract always holds the collateral of every active loan, as long as that collateral is a standard ERC20 token.
 
-Example 1: 
+| Check | Original | Fixed |
+|---|---|---|
+| The project's own 29 tests | All pass | All pass |
+| [18 attack tests](test/audit/Attacks.t.sol) | Every attack works | No attack works |
+| [Fuzzing](test/audit/Solvency.t.sol): two rules, 20,000 random calls each | Both broken within seconds | Both hold |
+| [Proof](test/audit/Proofs.t.sol): after a payout, a second repayment or claim pays nothing | Counterexample found | Proven |
+| [Proof](test/audit/Proofs.t.sol): the contract always holds the collateral of every active loan | False | Proven for standard ERC20 collateral |
 
-John requests a loan of $1,000 USDC for a period of 3 months. Mary places a bid on the loan saying she will provide the $1,000 USDC for 3 months with a 5.0% APR rate. This bid is then finalized after a period. John repaids the loan with a 5.0% the collateral is then transferred back to John. 
- 
+## How it works
 
-Example 2: 
-Joe has account history and requests a loan of 1,000,000,000 SHIBA. Macy bids on the loan for 6.0% APR and a collateral of 3wETH to help secure the loan. Joe does not repay the loan in time so the 3wETH is then claimed by Macy.
+1. **Request.** A borrower calls `submitLoanRequest` with the loan token, the amount, the duration and the collateral.
+2. **Bid.** For 7 days, lenders offer an interest rate with `createBid`. They can take a bid back with `cancelBid`.
+3. **Start.** In the 7 days after that, the borrower picks a bid with `selectBid`. The loan goes to the borrower and the collateral goes into the contract.
+4. **End.** The borrower repays in time with `repayLoan` and gets the collateral back. Otherwise the lender takes it with `claimCollateral`. Either way, 1% of the collateral stays behind as a fee.
 
+## Run it
 
-Updates: 
-Chainlink Automatic Collection on Defaulted Loans using Chain Keepers, basic tester contract is done, need to implement this into the main contract - 
+You need [Foundry](https://getfoundry.sh), and for the proofs [Halmos](https://github.com/a16z/halmos) 0.3.3 (`uv tool install halmos==0.3.3`).
+
+```bash
+git clone --depth 1 https://github.com/APexBlockchainDevelopments/Decentralized-Loan-Market-Place
+cd Decentralized-Loan-Market-Place
+git submodule update --init --depth 1
+
+forge test                              # tests, attacks and fuzzing against the fixed contract
+halmos --contract Proofs                # the proofs, about 3 minutes
+
+# The same against the original contract. Its own 29 tests pass there too.
+# The attacks, the fuzzing and the first proof fail, and most messages show the loss.
+FOUNDRY_PROFILE=original forge test
+FOUNDRY_PROFILE=original halmos --forge-build-out out-original --contract Proofs --function check_collateral
+```
+
+## Status
+
+One medium issue is [still open](audit/REPORT.md#m-02-a-lender-can-block-repayment-and-take-the-collateral), and there has been no independent audit. Do not use this contract with real money.

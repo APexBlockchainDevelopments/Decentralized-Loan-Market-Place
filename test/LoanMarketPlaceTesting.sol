@@ -2,8 +2,8 @@
 
 pragma solidity ^0.8.20;
 
-import {Library} from "../src/libraries/Library.sol";
-import {LoanMarketPlace} from "../src/LoanMarketPlace.sol";
+import {Library} from "target/libraries/Library.sol";
+import {LoanMarketPlace} from "target/LoanMarketPlace.sol";
 import {Test, console} from "forge-std/Test.sol";
 import {StdCheats} from "forge-std/StdCheats.sol";
 import {MockToken} from "./mocks/MockToken.sol";
@@ -338,15 +338,13 @@ contract LoanMarketPlaceTesting is StdCheats, Test{
         uint256 lenderCollateralBalanceBeforeRepayment = IERC20(CollateralToken).balanceOf(lender);
         uint256 marketCollateralPlaceBalanceBeforeRepayment = IERC20(CollateralToken).balanceOf(address(loanMarketPlace));
 
-        uint256 interestAmount = loanMarketPlace.calculateInterest(defaultBorrowAmount, defaultAPROffer, defaultLoanTime);
-        uint256 totalPaymentAmount = defaultBorrowAmount + interestAmount;
+        uint256 totalPaymentAmount = defaultBorrowAmount + loanMarketPlace.calculateInterest(defaultBorrowAmount, defaultAPROffer, defaultLoanTime);
         vm.startPrank(borrower);
         TokenToBeBorrowed.approve(address(loanMarketPlace), totalPaymentAmount);
         loanMarketPlace.repayLoan(0);
         vm.stopPrank();
 
-        Library.Loan memory loan = loanMarketPlace.getLoan(0);
-        assertEq(uint8(loan.loanStatus), uint8(Library.LoanStatus.Repaid));
+        assertEq(uint8(loanMarketPlace.getLoan(0).loanStatus), uint8(Library.LoanStatus.Repaid));
 
 
         //Finishing values

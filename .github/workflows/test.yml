@@ -1,34 +1,49 @@
-name: test
+name: Security checks
 
-on: workflow_dispatch
+on:
+  push:
+  pull_request:
 
-env:
-  FOUNDRY_PROFILE: ci
+permissions:
+  contents: read
 
 jobs:
-  check:
-    strategy:
-      fail-fast: true
-
-    name: Foundry project
+  tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
-
-      - name: Install Foundry
-        uses: foundry-rs/foundry-toolchain@v1
+          submodules: true
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
-          version: nightly
+          version: v1.7.1
 
-      - name: Run Forge build
-        run: |
-          forge --version
-          forge build --sizes
-        id: build
+      - name: Tests, attacks and fuzzing against the fixed contract
+        run: forge test
 
-      - name: Run Forge tests
-        run: |
-          forge test -vvv
-        id: test
+      - name: The project's own tests also pass on the original contract
+        run: FOUNDRY_PROFILE=original forge test --no-match-path "test/audit/*" | grep "29 tests passed, 0 failed"
+
+      - name: Every attack still works on the original contract
+        run: FOUNDRY_PROFILE=original forge test --match-contract Attacks --no-match-test OPEN | grep "0 passed; 18 failed"
+
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: v1.7.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Prove the fixed contract
+        run: uvx halmos@0.3.3 --contract Proofs
+
+      - name: The first proof fails on the original contract
+        run: FOUNDRY_PROFILE=original uvx halmos@0.3.3 --forge-build-out out-original --contract Proofs --function check_collateral | grep "0 passed; 1 failed"

@@ -2,9 +2,27 @@
 src = "src"
 out = "out"
 libs = ["lib"]
-remappings = ['@openzeppelin/contracts=lib/openzeppelin-contracts/contracts', '@chainlink/contracts=lib/chainlink/contracts']
+remappings = [
+    '@openzeppelin/contracts=lib/openzeppelin-contracts/contracts',
+    'target/=src/',
+]
 optimizer = true
 optimizer_runs = 200
 
-[profile.gas_reports]
-enabled = true
+[lint]
+lint_on_build = false
+
+[profile.default.invariant]
+runs = 200
+depth = 100
+fail_on_revert = true
+
+# The same tests, pointed at the contract as it was first published.
+[profile.original]
+src = "audit/original"
+out = "out-original"
+cache_path = "cache-original"
+remappings = [
+    '@openzeppelin/contracts=lib/openzeppelin-contracts/contracts',
+    'target/=audit/original/',
+]
